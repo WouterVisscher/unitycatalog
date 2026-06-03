@@ -11,6 +11,7 @@ import io.unitycatalog.server.service.credential.azure.ADLSLocationUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.UriScheme;
+import java.net.URI;
 import lombok.SneakyThrows;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.azure.AzureProperties;
@@ -18,6 +19,7 @@ import org.apache.iceberg.azure.adlsv2.ADLSFileIO;
 import org.apache.iceberg.gcp.GCPProperties;
 import org.apache.iceberg.gcp.gcs.GCSFileIO;
 import org.apache.iceberg.io.FileIO;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
@@ -29,6 +31,13 @@ import java.util.Map;
 import java.util.Set;
 
 public class FileIOFactory {
+
+  private static final String ENV_S3_ENDPOINT = "UC_S3_ENDPOINT";
+  private static final String ENV_S3_REGION = "UC_S3_REGION";
+  private static final String ENV_S3_PATH_STYLE = "UC_S3_PATH_STYLE";
+  private static final String ENV_S3_ACCESS_KEY_ID = "UC_S3_ACCESS_KEY_ID";
+  private static final String ENV_S3_SECRET_ACCESS_KEY = "UC_S3_SECRET_ACCESS_KEY";
+  private static final String ENV_S3_SESSION_TOKEN = "UC_S3_SESSION_TOKEN";
 
   private final StorageCredentialVendor storageCredentialVendor;
   private final Map<NormalizedURL, S3StorageConfig> s3Configurations;
@@ -84,25 +93,51 @@ public class FileIOFactory {
 
   protected S3FileIO getS3FileIO(NormalizedURL location) {
     S3StorageConfig s3StorageConfig = s3Configurations.get(location.getStorageBase());
+    String s3Endpoint = getEnv(ENV_S3_ENDPOINT);
+    String s3Region =
+      firstNonEmpty(getEnv(ENV_S3_REGION), s3StorageConfig.getRegion(), "us-east-1");
+    boolean pathStyle =
+        Boolean.parseBoolean(
+            firstNonEmpty(getEnv(ENV_S3_PATH_STYLE), s3Endpoint != null ? "true" : "false"));
 
     S3FileIO s3FileIO =
-        new S3FileIO(() -> getS3Client(getAwsCredentialsProvider(location),
-            s3StorageConfig.getRegion()));
+      new S3FileIO(
+        () ->
+          getS3Client(
+            getAwsCredentialsProvider(location), s3Region, s3Endpoint, pathStyle));
 
     s3FileIO.initialize(Map.of());
 
     return s3FileIO;
   }
 
-  protected S3Client getS3Client(AwsCredentialsProvider awsCredentialsProvider, String region) {
-    return S3Client.builder()
-        .region(Region.of(region))
-        .credentialsProvider(awsCredentialsProvider)
-        .forcePathStyle(false)
-        .build();
+  protected S3Client getS3Client(
+      AwsCredentialsProvider awsCredentialsProvider,
+      String region,
+      String endpoint,
+      boolean forcePathStyle) {
+    var builder =
+        S3Client.builder()
+            .region(Region.of(region))
+            .credentialsProvider(awsCredentialsProvider)
+            .forcePathStyle(forcePathStyle);
+    if (endpoint != null) {
+      builder = builder.endpointOverride(URI.create(endpoint));
+    }
+    return builder.build();
   }
 
   private AwsCredentialsProvider getAwsCredentialsProvider(NormalizedURL location) {
+    String accessKey = getEnv(ENV_S3_ACCESS_KEY_ID);
+    String secretKey = getEnv(ENV_S3_SECRET_ACCESS_KEY);
+    String sessionToken = getEnv(ENV_S3_SESSION_TOKEN);
+    if (accessKey != null && secretKey != null) {
+      return sessionToken == null
+          ? StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey))
+          : StaticCredentialsProvider.create(
+              AwsSessionCredentials.create(accessKey, secretKey, sessionToken));
+    }
+
     try {
       AwsCredentials awsSessionCredentials =
           storageCredentialVendor.vendCredential(location, privileges).getAwsTempCredentials();
@@ -114,5 +149,19 @@ public class FileIOFactory {
     } catch (BaseException e) {
       return DefaultCredentialsProvider.create();
     }
+  }
+
+  private static String getEnv(String key) {
+    String value = System.getenv(key);
+    return value == null || value.trim().isEmpty() ? null : value.trim();
+  }
+
+  private static String firstNonEmpty(String... values) {
+    for (String value : values) {
+      if (value != null && !value.isBlank()) {
+        return value;
+      }
+    }
+    return null;
   }
 }
